@@ -319,7 +319,7 @@ carry must never be advertised just because its byte decoded.
 Profile 1 section spans require fixed timing: swing is zero and primary note
 commands Bxx, Dxx, Fxx (including F00), E6x and EEx are refused inside spans.
 FXPL is scanned too: its current player namespace allows only 0x30 accent and
-0x31 glide; future commands 0x32..0x3f are refused there. Mixer commands are a
+0x31 glide and 0x32 Reset Track State; future commands 0x33..0x3f are refused there. Mixer commands are a
 separate namespace, not ProTracker transport commands. Ordinary files remain
 unrestricted. Section entry bpm/speed explicitly determine timing; no timing
 state is inherited from an earlier order occurrence.
@@ -399,3 +399,27 @@ NTRK and audio export is WAV; MOD/XM are import formats, not export targets.
 The current browser editor refuses NCOL files explicitly before adoption because
 its editable snapshot has no column axis. The shared player/mixer implementation
 is the same in native and WASM builds.
+
+
+## Reset Track State
+
+`RST` is note effect `0x13` (display `Rxx`) or track FXPL command `0x32`.
+Both use the same sparse operand decoder: `00` = containing track, `0A` = all
+module tracks, including hidden/muted ones; every other byte is inert and
+preserved. The registry offers exactly “Containing track” and “All tracks”.
+Both scopes are legal in enabled n1–n4 and track FX1–FX8, never meta lanes.
+
+Storage remains the existing Note, NCOL and FXPL cells, with operands unchanged.
+Saving any RST encoding also writes critical EFXS `13 00`, including FX-only
+songs and invalid operands. EFXS-aware readers whose maximum effect is `12`
+refuse the file instead of skipping an audible reset. No new block or version.
+
+`player_row` collects the entire bounded track mask before processing any track.
+It resets each selected track once before all same-row notes/other effects,
+preserving their normal relative order. The mixer consumes the resulting event
+once after lifecycle sync and before meta/FX dispatch, also without FXPL.
+It never overwrites same-row player pan/note results and never repeats on later
+ticks, pattern delay or unmarked wrap. A repeated authored row runs it again.
+The command resets runtime memory only; saved module and host Perform authority
+remain untouched. Command defaults and retained voice/tail state are described
+in [the command reference](README.md#effects).

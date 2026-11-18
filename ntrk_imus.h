@@ -209,9 +209,9 @@ inline bool imus_score_command(uint8_t effect, uint8_t param) {
   return effect!=0x0b && effect!=0x0d && effect!=0x0f &&
       !(effect==0x0e && ((param>>4)==6 || (param>>4)==14));
 }
-// Only the current articulation commands inhabit the player's FXPL namespace.
+// Only current player commands are admitted from the player's FXPL namespace.
 // Reject future player commands in spans; mixer commands are a different namespace.
-inline bool imus_plane_command(uint8_t cmd) { return cmd<0x30 || cmd==0x30 || cmd==0x31 || cmd>=0x40; }
+inline bool imus_plane_command(uint8_t cmd) { return cmd<0x30 || cmd==0x30 || cmd==0x31 || cmd==kFxplResetTrack || cmd>=0x40; }
 // Per-pattern row flags for span checks: bit r of `bad[p]` marks a row of pattern p
 // holding a note command or FXPL lane command a section span may not contain.
 // A pattern is scanned once per validation, on the first span that reaches it, so

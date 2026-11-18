@@ -537,7 +537,8 @@ struct Mixer {
   uint32_t voice_age[kMaxChannels*kMaxNoteColumns] = {};
 
   // -- The effect plane's state. **Not one field of it is touched for a module
-  // whose `fx` is null**, which is the whole of the bit-identity guarantee; see
+  // whose `fx` is null and which has no authored RST**, preserving the plain
+  // module bit-identity guarantee; see
   // `fxpl_run` for the rest.
   //
   // Values in parameter space, 0..255. `fxpl_write` puts each one through to
@@ -581,6 +582,7 @@ struct Mixer {
   // delay pins `tick` at `speed - 1` and returns, so a dozen held ticks report
   // the same triple; at speed 1 on a one-row loop none of the three ever moves;
   // and a seek to the row already playing is invisible in all three.
+  uint64_t reset_seen = 0; // last consumed Player::reset_serial
   uint64_t fxpl_seen = 0;
   uint64_t fxpl_epoch = 0;
   bool     fxpl_synced = false;

@@ -432,7 +432,19 @@ const uint8_t kFxOffset = 0x11;
 // past the nibble, so also covered by EFXS.
 const uint8_t kFxSliceOn = 0x12;
 // The highest note effect this reader plays. EFXS names one above it -> refused.
-const uint8_t kFxLast = kFxSliceOn;
+const uint8_t kFxResetTrack = 0x13; // RST: command memory defaults, voices continue
+const uint8_t kFxplResetTrack = 0x32; // track FX spelling of the same command
+const uint8_t kFxLast = kFxResetTrack;
+
+// Sparse operands: invalid bytes remain stored, but perform no reset.
+enum class ResetScope { Invalid, Track, All };
+inline ResetScope reset_scope(uint8_t param) {
+  return param == 0 ? ResetScope::Track : param == 0x0A ? ResetScope::All : ResetScope::Invalid;
+}
+inline const char *const *reset_scope_names() {
+  static const char *const names[2] = {"Containing track", "All tracks"};
+  return names;
+}
 
 struct Note {
   uint8_t note = 0;         // 0 none, else 1..note_max
@@ -920,7 +932,8 @@ struct Channel {
   // below it every value is an integer no larger than 856 and every operation
   // on one is an add, a subtract or a compare, all of which are exact in double.
   double period = 0.0;       // what is sounding, after vibrato and arpeggio
-  double base_period = 0.0;  // what the row asked for
+  double base_period = 0.0;  // sustained pitch, including accumulated slides
+  uint8_t pitch_note = 0;    // latest authored raw note, before transpose or slides
   double target_period = 0.0;  // where tone portamento is heading
   float volume = 0.f;        // 0..64
   double pos = 0.0;          // sample position, frames
@@ -1121,6 +1134,11 @@ struct Player {
   // commands and seed explicit MIXR or center; notes then supply their defaults.
   float pan[kMaxChannels] = {};
   bool pan_held[kMaxChannels] = {}; // explicit channel or command overrides instrument
+  // Published by player_row's pre-pass, consumed once by each mixer. Pan is
+  // captured before the remaining row commands supply their own overrides.
+  uint64_t reset_serial = 0;
+  uint16_t reset_mask = 0;
+  float reset_pan[kMaxChannels] = {};
   uint64_t pan_epoch = 0;          // start/seek invalidates mixer automation
 
   // Host stereo width: 0 mono, 1 preserves explicit pan endpoints (default).
@@ -1136,6 +1154,7 @@ struct Player {
   // effects on the row go on running through the delay, which is what the
   // effect is for; retriggering the notes instead would make it a stutter.
   int extra_ticks = 0;
+  bool row_held = false;     // final-tick delay, distinct from a fresh row at speed 1
 
   // E6x, pattern loop. One per player rather than per channel: modules that use
   // it put it on one channel, and a per-channel loop point is a different
@@ -1143,6 +1162,9 @@ struct Player {
   int loop_row = 0;
   int loop_count = 0;
 };
+
+// Tick zero alone also names a held final tick at speed one.
+inline bool player_row_pending(const Player *p) { return p->tick == 0 && !p->row_held; }
 
 // Whether channel `c` should be dropped where the player currently is -- the
 // listener's mute, or the tune's own for the section it is in.

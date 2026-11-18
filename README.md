@@ -794,9 +794,10 @@ imported sample out of tune.
 **`0x000D` EFXS says which note commands past the nibble the patterns use**:
 `u8` the highest one, `u8` reserved zero. The loader does not bound a cell's
 effect byte, so a reader that predates a command would play every note carrying
-it from the top; written critical exactly when such a command (today `S`) is
+it from the top; written critical exactly when such a command (`S`, `H`, or `RST`) is
 used, it makes that reader refuse the file instead. `SLC` needs none — SLIC
-already protects it.
+already protects it. `RST` writes critical `13 00` even when it appears only
+in track FXPL (`32`), so an older EFXS-aware reader refuses it honestly.
 
 **`0x000E` EDIT is editor-only metadata**: `u16` version (1), `u16`
 `hidden_channels` (bit `c` set = an editor does not draw channel `c`), `u16`
@@ -976,6 +977,34 @@ cannot collide with a ProTracker digit:
 - `Hxx` (`0x12`, `SLO`) — start at slice `xx`, like `SLC`, and play on past its
   boundary whatever the instrument's slice stop says: slice stop is per
   instrument, this is the per-note way from a slice to the end.
+
+- `Rxx` (`0x13`, `RST`; track FXPL `0x32`) — **Reset Track State**.
+  `R00` resets the containing track; `R0A` applies the same reset to every module
+  track, including hidden and muted tracks. The other 254 operand bytes are
+  invalid and ignored, and are preserved on save. The two choices are
+  “Containing track” and “All tracks”; no masking, clamping or parameter recall.
+  Legal in every enabled note column n1–n4 and track FX1–FX8, never meta lanes.
+  The entire row is scanned first, selected tracks reset once, then notes and
+  remaining commands run in their existing order. A later-track `R0A` therefore
+  precedes an earlier-track override. It runs only when authored, never on wrap.
+
+The reset forgets remembered portamento/volume slides, sample offset, arpeggio,
+vibrato/tremolo (including waves and phases), accent, glide, glissando,
+retrigger and cut/delay ticks, including a pending delayed note. Each retained
+instrument supplies volume, finetune and tuning (no instrument: 0/0/1).
+Pitch returns to the latest authored raw-note destination with that instrument's
+transpose/tuning; accepted ties and porta targets update the destination,
+delayed notes update it only when triggered. No pitch means zero. Pan returns
+to saved explicit MIXR pan, otherwise the retained primary instrument's pan or
+center. The mixer clears the track's command memories/latches and local filter
+override, restores saved sends and the insert's configured parameters.
+
+Instrument selection, playing state, sample/oscillator positions, slice stop,
+envelopes, synth age/internal filters, shared voice RNG and DSP tails continue.
+The insert keeps its kind and state; send/master effects and their internal
+modulation continue untouched. Strip gain/routing, current master gain, buses,
+transport, tempo and saved/Perform content remain unchanged. Same-row normal
+commands and macros run after reset and retain their existing precedence.
 
 **Not implemented**, and skipped rather than approximated — a tune that uses one
 plays without it, which is an audible gap rather than a wrong note:

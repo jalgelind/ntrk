@@ -885,7 +885,7 @@ const uint16_t kBlockItun = 0x000C;
 // One byte per instrument; absence in older input means all instruments centered.
 const uint16_t kBlockIpan = 0x000F;
 const int kMaxTune = 1024;                 // +-128 semitones, in eighths
-// EFXS: `u8` the highest note effect past the nibble the patterns use, `u8`
+// EFXS: `u8` the highest required note vocabulary (including FXPL RST), `u8`
 // reserved zero. **The loader does not bound `Note::effect`**, so a reader that
 // predates a command would silently play every note carrying it from the top;
 // this block, written critical exactly when such a command is used, makes that
@@ -1982,6 +1982,15 @@ module_save(const Module *module, uint8_t *out, size_t cap, size_t *written) {
   }
   const bool want_ncol=module_polyphonic(module);
   const size_t ncol_bytes=want_ncol ? 20u+cells*12u : 0u;
+  // FXPL is optional; an FX-only reset still needs the critical capability
+  // marker so an older EFXS-aware reader cannot silently omit the reset.
+  if (module->fx) for (int pat = 0; pat < module->pattern_count; ++pat)
+    for (int r = 0; r < module->rows; ++r)
+      for (int c = 0; c < module->channels; ++c)
+        for (int col = 0; col < module->fx_columns; ++col)
+          if (module->fx[((size_t) pat * module->rows + r) * module_lanes(module) +
+                         c * module->fx_columns + col].cmd == kFxplResetTrack)
+            efxs_high = kFxResetTrack;
   const bool want_efxs = efxs_high != 0u;
   const bool want_edit = module->hidden_channels != 0u;   // see kBlockEdit
 
@@ -2457,13 +2466,19 @@ player_instrument_pan(Player *p, int c, int instrument) {
     p->pan[c] = instrument > 0 ? pan_from_byte(p->module->instruments[instrument - 1].pan) : 0.f;
 }
 inline void
+player_reset_track_pan(Player *p, int c, bool instrument_fallback) {
+  const uint8_t b = p->module ? p->module->mix[kMixrPanAt + c] : 0;
+  p->pan[c] = b ? pan_from_byte(b) : 0.f;
+  p->pan_held[c] = b != 0;
+  if (instrument_fallback && p->module)
+    player_instrument_pan(p, c, p->channels[c].instrument);
+}
+inline void
 player_reset_pan(Player *p) {
   ++p->pan_epoch;
-  for (int c = 0; c < kMaxChannels; ++c) {
-    const uint8_t b = p->module ? p->module->mix[kMixrPanAt + c] : 0;
-    p->pan[c] = b ? pan_from_byte(b) : 0.f;
-    p->pan_held[c] = b != 0;
-  }
+  p->reset_mask = 0;
+  for (int c = 0; c < kMaxChannels; ++c)
+    player_reset_track_pan(p, c, false);
 }
 // Shared balance law, evaluated after sequencing at every render run.
 inline void
@@ -2543,8 +2558,10 @@ player_start_result(Player *player, const Module *module,
     muted[i] = player->muted[i];
 
   const uint64_t epoch = player->pan_epoch;
+  const uint64_t reset_serial = player->reset_serial;
   *player = Player();
   player->pan_epoch = epoch;
+  player->reset_serial = reset_serial;
 
   for (int i = 0; i < kMaxChannels; ++i)
     player->muted[i] = muted[i];
@@ -2651,6 +2668,7 @@ player_seek(Player *player, int order, int row) {
   player->order = order;
   player->row = row;
   player->tick = 0;
+  player->row_held = false;
   player->until_tick = 0.0;
   player->break_row = -1;
   player->jump_order = -1;
@@ -2699,9 +2717,10 @@ frames_per_tick(const Player *player, double sample_rate) {
 // The tick counter transition, shared by playback and clock lookahead. EEx
 // holds the final tick instead of advancing the arrangement.
 inline bool
-advance_tick(int &tick, int speed, int &extra) {
+advance_tick(int &tick, int speed, int &extra, bool *held = nullptr) {
+  if (held) *held = false;
   if (++tick < speed) return false;
-  if (extra > 0) { --extra; tick = speed - 1; return false; }
+  if (extra > 0) { --extra; tick = speed - 1; if (held) *held = true; return false; }
   tick = 0;
   return true;
 }
@@ -2711,10 +2730,11 @@ advance_tick(int &tick, int speed, int &extra) {
 // No Player copy (voices are large), callbacks or future row commands.
 struct TickCountdown {
   int tick, extra, speed;
+  bool held;
   double residual, duration;
   uint64_t frames;
   TickCountdown(const Player *p, double rate)
-      : tick(p->tick), extra(p->extra_ticks), speed(p->speed),
+      : tick(p->tick), extra(p->extra_ticks), speed(p->speed), held(p->row_held),
         residual(p->until_tick), duration(frames_per_tick(p, rate)), frames(0) {}
   bool wait() {
     // Keep the shared int ceil conversion defined. Reject nonfinite values too.
@@ -2729,7 +2749,7 @@ struct TickCountdown {
   }
   void fire() {
     residual += duration;
-    advance_tick(tick, speed, extra);
+    advance_tick(tick, speed, extra, &held);
   }
 };
 
@@ -3085,6 +3105,7 @@ note_transposed(const Module *m, const Channel *ch, int note) {
 inline void
 channel_trigger(const Module *m, Channel *ch, int note, double start_frame,
                 double sample_rate) {
+  ch->pitch_note = (uint8_t) note;
   const double period =
       period_for(note_transposed(m, ch, note), ch->finetune);
   ch->base_period = period;
@@ -3192,6 +3213,29 @@ player_preview(Player *player, int channel, int note, int instrument,
   return true;
 }
 
+// Forget authored command state without restarting the retained voice.
+inline void
+channel_reset_commands(const Module *m, Channel *ch, double sample_rate) {
+  ch->porta_speed = ch->tone_speed = ch->volslide = ch->offset = 0;
+  ch->arpeggio = ch->vib_speed = ch->vib_depth = ch->vib_pos = ch->vib_wave = 0;
+  ch->trem_speed = ch->trem_depth = ch->trem_pos = ch->trem_wave = 0;
+  ch->trem_offset = ch->accent = 0.f;
+  ch->slide_k = ch->synth_glide = 0.0;
+  ch->slide_ticks = 0;
+  ch->slide_rate = 0.f;
+  ch->retrig = ch->cut_tick = ch->delay_tick = ch->delay_note = 0;
+  ch->glissando = ch->cut_pending = ch->delay_pending = false;
+  const Instrument *ins = ch->instrument > 0 && ch->instrument <= m->instrument_count
+                              ? &m->instruments[ch->instrument - 1] : nullptr;
+  ch->volume = ins ? (float) ins->volume : 0.f;
+  ch->finetune = ins ? ins->finetune : 0;
+  ch->tune_ratio = ins ? instrument_tune_ratio(*ins) : 1.0;
+  ch->base_period = ch->period = ch->target_period = ch->pitch_note
+      ? period_for(note_transposed(m, ch, ch->pitch_note), ch->finetune) : 0.0;
+  channel_set_step(ch, sample_rate);
+  ch->synth_step = ch->step;
+}
+
 // The player's half of the FXPL plane. **The plane is read by whichever module
 // owns the target, split by command range**: the mixer takes 0x01..0x17 — pan,
 // sends, master gain, the voice filter — and the player takes 0x30..0x3F,
@@ -3237,6 +3281,39 @@ player_row(Player *player, double sample_rate) {
       ((size_t) pattern * (size_t) m->rows + (size_t) player->row) *
       (size_t) module_lanes(m);
   const FxCell *plane = m->fx != nullptr ? m->fx + plane_row : nullptr;
+
+  // The sole bounded reset scan: every placement is equivalent, duplicates
+  // reset a track once, and all remaining commands keep their normal order.
+  uint16_t reset = 0;
+  const uint16_t all = (uint16_t) ((1u << m->channels) - 1u);
+  for (int c = 0; c < m->channels; ++c) {
+    for (int nc = 0; nc < m->note_columns[c]; ++nc) {
+      const Note &n = *module_note(m, pattern, player->row, c, nc);
+      if (n.effect == kFxResetTrack) {
+        const ResetScope scope = reset_scope(n.param);
+        if (scope == ResetScope::All) reset |= all;
+        else if (scope == ResetScope::Track) reset |= (uint16_t) (1u << c);
+      }
+    }
+    if (plane) for (int col = 0; col < m->fx_columns; ++col) {
+      const FxCell &f = plane[c * m->fx_columns + col];
+      if (f.cmd == kFxplResetTrack) {
+        const ResetScope scope = reset_scope(f.param);
+        if (scope == ResetScope::All) reset |= all;
+        else if (scope == ResetScope::Track) reset |= (uint16_t) (1u << c);
+      }
+    }
+  }
+  player->reset_mask = reset;
+  if (reset) {
+    ++player->reset_serial;
+    for (int c = 0; c < m->channels; ++c) if (reset & (1u << c)) {
+      for (int nc = 0; nc < m->note_columns[c]; ++nc)
+        channel_reset_commands(m, player_voice(player, c, nc), sample_rate);
+      player_reset_track_pan(player, c, true);
+      player->reset_pan[c] = player->pan[c];
+    }
+  }
 
   for (int c = 0; c < m->channels; ++c) for (int nc=0;nc<m->note_columns[c];++nc) {
     Channel *ch = player_voice(player,c,nc);
@@ -3371,6 +3448,7 @@ player_row(Player *player, double sample_rate) {
       channel_note_off(m, ch);
     } else if (n.note > 0 && (int) n.note <= m->note_max) {
       if (tone_porta || tie) {
+        ch->pitch_note = n.note;
         ch->target_period =
             period_for(note_transposed(m, ch, (int) n.note), ch->finetune);
       } else if (delayed) {
@@ -3810,14 +3888,14 @@ player_frames_until_row(const Player *player, double rate) {
   const Module *m = player->module;
   if (m->order_count < 1 || m->pattern_count < 1 || m->rows < 1 || m->channels < 1)
     return UINT32_MAX;
-  if (player->tick != 0) {
+  if (!player_row_pending(player)) {
     int order, row;
     if (!player_next_position(player, order, row)) return UINT32_MAX;
   }
   TickCountdown clock(player, rate);
   for (;;) {
     if (!clock.wait() || clock.frames >= UINT32_MAX) return UINT32_MAX;
-    if (!clock.tick) return uint32_t(clock.frames);
+    if (!clock.tick && !clock.held) return uint32_t(clock.frames);
     clock.fire();
   }
 }
@@ -3847,12 +3925,12 @@ player_tick(Player *player, double sample_rate) {
   if (player->row < 0 || player->row >= m->rows)
     player->row = player->row < 0 ? 0 : m->rows - 1;
 
-  if (player->tick == 0)
+  if (player_row_pending(player))
     player_row(player, sample_rate);
   else
     player_effects(player, sample_rate);
 
-  if (advance_tick(player->tick, player->speed, player->extra_ticks))
+  if (advance_tick(player->tick, player->speed, player->extra_ticks, &player->row_held))
     player_advance(player);
 }
 
@@ -4510,6 +4588,13 @@ text_step(TextOut *t, uint8_t v) {
   text_signed2(t, (long) (int8_t) v, 255);
 }
 
+inline void
+reset_scope_text(TextOut *t, uint8_t param) {
+  const ResetScope scope = reset_scope(param);
+  if (scope == ResetScope::Invalid) text_add(t, "Invalid operand, ignored");
+  else text_add(t, reset_scope_names()[scope == ResetScope::All ? 1 : 0]);
+}
+
 // "C40" — ProTracker's own notation, one nibble of effect and a byte of
 // parameter.
 //
@@ -4521,6 +4606,11 @@ inline size_t
 note_fx_repr(uint8_t effect, uint8_t param, char *out, size_t cap) {
   TextOut t;
   text_init(&t, out, cap);
+  if (effect == kFxResetTrack) {
+    text_char(&t, 'R');
+    text_hex(&t, param, 2);
+    return t.len;
+  }
   if (effect == kFxSlice)
     text_char(&t, 'G');
   else if (effect == kFxOffset)
@@ -4710,7 +4800,7 @@ note_fx_table(int *count) {
       "sine", "ramp", "square", "random",
       "sine, no retrigger", "ramp, no retrigger",
       "square, no retrigger", "random, no retrigger"};
-  static const CmdInfo kTable[35] = {
+  static const CmdInfo kTable[36] = {
       {0x00, "ARP", "Arpeggio", ParamShape::SplitNibble, 0, nullptr},
       {0x01, "PTU", "Portamento up", ParamShape::Continuous, 0, nullptr},
       {0x02, "PTD", "Portamento down", ParamShape::Continuous, 0, nullptr},
@@ -4750,9 +4840,10 @@ note_fx_table(int *count) {
       {0x10, "SLC", "Play slice", ParamShape::Continuous, 0, nullptr},
       {0x11, "SOF", "Offset by fraction or slice", ParamShape::Continuous, 0, nullptr},
       {0x12, "SLO", "Play from slice on", ParamShape::Continuous, 0, nullptr},
+      {kFxResetTrack, "RST", "Reset Track State", ParamShape::Choice, 2, reset_scope_names()},
   };
   if (count != nullptr)
-    *count = 35;
+    *count = 36;
   return kTable;
 }
 
@@ -4771,6 +4862,8 @@ note_fx_table(int *count) {
 // got broken and then caught.
 inline int
 note_fx_index(uint8_t effect, uint8_t param) {
+  if (effect == kFxResetTrack)
+    return 35;
   if (effect == kFxSlice)
     return 32;
   if (effect == kFxOffset)
@@ -4837,6 +4930,12 @@ note_fx_describe(uint8_t effect, uint8_t param, char *out, size_t cap) {
   // **Before the mask**, for the reason `note_fx_index` tests it first: this
   // switch is over a nibble, and `SLC 05` reaching it would be described as an
   // arpeggio.
+  if (effect == kFxResetTrack) {
+    text_add(&t, "Reset Track State: ");
+    reset_scope_text(&t, param);
+    text_add(&t, "; before row commands, voices and tails continue");
+    return t.len;
+  }
   if (effect == kFxSlice) {
     text_add(&t, "Play slice ");
     text_int(&t, (long) param);
@@ -5009,7 +5108,11 @@ fxpl_player_describe(uint8_t cmd, uint8_t param, char *out, size_t cap) {
       text_int(&t, (long) param);
       text_add(&t, " ticks");
     }
-  } else if (cmd >= 0x32u && cmd < 0x40u) {
+  } else if (cmd == kFxplResetTrack) {
+    text_add(&t, "Reset Track State: ");
+    reset_scope_text(&t, param);
+    text_add(&t, "; before row commands, voices and tails continue");
+  } else if (cmd >= 0x33u && cmd < 0x40u) {
     text_add(&t, "Reserved (0x");
     text_hex(&t, cmd, 2);
     text_add(&t, ")");

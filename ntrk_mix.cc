@@ -1550,8 +1550,37 @@ fxpl_slide(Mixer *mx, Player *player) {
   }
 }
 
+// Consume the player's event after lifecycle sync and before row dispatch.
+// No player writes here: note/instrument/pan commands have already run.
+static void
+mixer_reset_tracks(Mixer *mx, const Player *player) {
+  if (mx->reset_seen == player->reset_serial) return;
+  mx->reset_seen = player->reset_serial;
+  for (int c = 0; c < player->module->channels; ++c) {
+    if (!(player->reset_mask & (1u << c))) continue;
+    for (int i = 0; i < kFxplCmdCount; ++i) mx->fxpl_mem[c][i] = 0;
+    for (int col = 0; col < kMaxFxColumns; ++col)
+      mx->fxpl_cmd[c][col] = mx->fxpl_param[c][col] = 0;
+    mx->fxpl_val[c][kFxplPan] = fxpl_clamp(128.f + player->reset_pan[c] * 127.f);
+    mx->fxpl_val[c][kFxplGain] = fxpl_clamp(mx->master_gain * 128.f);
+    mx->fxpl_val[c][kFxplCutoff] = 255.f;
+    mx->fxpl_val[c][kFxplRes] = 0.f;
+    mx->fxpl_filter[c] = false;
+    mx->fxpl_type[c] = 0;
+    for (int s = 0; s < kSends; ++s) {
+      mx->send_level[c][s] = config_send_level(player->module->mix, c, s);
+      mx->fxpl_val[c][kFxplSend + s] = fxpl_clamp(mx->send_level[c][s] * 255.f);
+    }
+    slot_revert(&mx->insert[c]);
+  }
+}
+
 void
 fxpl_run(Mixer *mx, Player *player, int order, int row, int tick) {
+  if (!player->module->fx) {
+    mixer_reset_tracks(mx, player);
+    return;
+  }
   const uint64_t n = player->ticks_elapsed;
   uint64_t ticks;
   if (!mx->fxpl_synced || mx->fxpl_epoch != player->pan_epoch || n < mx->fxpl_seen) {
@@ -1563,9 +1592,12 @@ fxpl_run(Mixer *mx, Player *player, int order, int row, int tick) {
     ticks = 1;
   } else {
     ticks = n - mx->fxpl_seen;
-    if (ticks == 0)
-      return;                     // a run that did not cross a tick
+    if (ticks == 0) {
+      mixer_reset_tracks(mx, player);
+      return;
+    }
   }
+  mixer_reset_tracks(mx, player);
   mx->fxpl_epoch = player->pan_epoch;
   mx->fxpl_seen = n;
 
@@ -1643,7 +1675,7 @@ mixer_render_add(Mixer *mx, Player *player, double *buffer, int frames,
     // plane can learn which row is starting. See fxpl_run.
     const int at_order = player->order;
     const int at_row = player->row;
-    const int at_tick = player->tick;
+    const int at_tick = player_row_pending(player) ? 0 : 1;
 
     int run = player_run_begin(player, rate, frames - frame);
     if (run == 0)
@@ -1679,7 +1711,7 @@ mixer_render_add(Mixer *mx, Player *player, double *buffer, int frames,
 
     mixer_pan_gains(player, stereo, gain_l, gain_r);
 
-    if (plane) {
+    if (plane || mx->reset_seen != player->reset_serial) {
       fxpl_run(mx, player, at_order, at_row, at_tick);
       // Pan is the one thing the plane writes that was hoisted out of the loop,
       // so it is the one thing that has to be taken again.
@@ -2491,7 +2523,7 @@ plane_fixed_table(int *count) {
   // One list, in `ntrk.h`. These four names were written out twice in this file
   // before, and an editor's instrument panel would have been the third copy.
   const char *const *kFilterTypes = filter_mode_names(nullptr);
-  static const CmdInfo kTable[19] = {
+  static const CmdInfo kTable[20] = {
       {0x01, "PAN", "Set pan", ParamShape::Continuous, 0, nullptr},
       {0x02, "PNS", "Pan slide", ParamShape::Continuous, 0, nullptr},
       {0x03, "VOL", "Set master gain", ParamShape::Continuous, 0, nullptr},
@@ -2511,9 +2543,10 @@ plane_fixed_table(int *count) {
       {0x17, "SS4", "Send 4 slide", ParamShape::Continuous, 0, nullptr},
       {0x30, "ACC", "Accent", ParamShape::Continuous, 0, nullptr},
       {0x31, "SLD", "Slide", ParamShape::Continuous, 0, nullptr},
+      {kFxplResetTrack, "RST", "Reset Track State", ParamShape::Choice, 2, reset_scope_names()},
   };
   if (count != nullptr)
-    *count = 19;
+    *count = 20;
   return kTable;
 }
 
@@ -2844,6 +2877,11 @@ static int
 command_choice_index(const CommandInfo *ci, uint8_t param) {
   if (ci->choice_count <= 0)
     return 0;
+  if ((ci->lane == Lane::NoteEffect && ci->cmd == kFxResetTrack) ||
+      (ci->lane == Lane::PlaneChannel && ci->cmd == kFxplResetTrack)) {
+    const ResetScope scope = reset_scope(param);
+    return scope == ResetScope::Track ? 0 : scope == ResetScope::All ? 1 : -1;
+  }
   if (ci->lane == Lane::NoteEffect) {
     // Every choice in that lane is an `E` sub-command, so the value is the low
     // nibble. Glissando is on for anything but zero; a waveform selector is
@@ -3039,8 +3077,14 @@ command_value_text(const CommandInfo *ci, uint8_t param, char *out,
   text_init(&t, out, cap);
   if (ci == nullptr || ci->shape == ParamShape::Unused)
     return t.len;      // nothing reads the byte; a number here would be a lie
-  if (ci->shape == ParamShape::Choice)
-    return command_choice_text(ci, command_choice_index(ci, param), out, cap);
+  if (ci->shape == ParamShape::Choice) {
+    const int index = command_choice_index(ci, param);
+    if (index < 0) {
+      text_add(&t, "Invalid operand, ignored");
+      return t.len;
+    }
+    return command_choice_text(ci, index, out, cap);
+  }
   if (ci->lane == Lane::NoteEffect)
     note_value_text(&t, ci, param);
   else

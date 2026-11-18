@@ -2580,7 +2580,7 @@ test_offset_display() {
 
   int count = 0;
   const ntrk::CmdInfo *table = ntrk::note_fx_table(&count);
-  CHECK(count == 35);
+  CHECK(count == 36);
   CHECK(table[33].cmd == ntrk::kFxOffset);
   CHECK(ntrk::note_fx_index(ntrk::kFxOffset, 0u) == 33);
 }
@@ -3018,7 +3018,7 @@ test_slc_display() {
   // The table is one longer, and the new row is the command it says it is.
   int count = 0;
   const ntrk::CmdInfo *table = ntrk::note_fx_table(&count);
-  CHECK(count == 35);
+  CHECK(count == 36);
   CHECK(table[32].cmd == ntrk::kFxSlice);
   CHECK(strcmp(table[32].mnemonic, "SLC") == 0);
   CHECK(ntrk::note_fx_index(ntrk::kFxSlice, 0u) == 32);
@@ -9007,7 +9007,7 @@ static void test_imus() {
     const uint8_t params[]={0,0,170,0x60,0xe1};
     for (int i=0;i<5;++i) { notes[0].effect=bad[i]; notes[0].param=params[i];
       CHECK(!module_save(&m,nullptr,0,&n2)); }
-    notes[0]=Note(); fx[0].cmd=0x32; CHECK(!module_save(&m,nullptr,0,&n2));
+    notes[0]=Note(); fx[0].cmd=0x33; CHECK(!module_save(&m,nullptr,0,&n2));
     fx[0].cmd=0x30; CHECK(module_save(&m,nullptr,0,&n2)); fx[0].cmd=0;
     m.swing=1; CHECK(!module_save(&m,nullptr,0,&n2)); m.swing=0;
     cue[2]=99; CHECK(!imus_encode(1,1,5,records,4,nullptr,0,&n2,&m)); cue[2]=3;
@@ -9081,11 +9081,11 @@ static void test_note_column_reasons() {
   const char base[]="1111111101101010", extended[]="1111110101111101";
   for (int effect=0;effect<256;++effect) for (int param=0;param<256;++param) {
     Note n;n.note=13;n.instrument=1;n.effect=uint8_t(effect);n.param=uint8_t(param);
-    const bool allowed=effect<16 ? (effect==14 ? extended[param>>4] : base[effect])=='1' : effect<=18;
+    const bool allowed=effect<16 ? (effect==14 ? extended[param>>4] : base[effect])=='1' : effect<=19;
     CHECK(extra_note_valid(&m,n)==allowed);
     CHECK((extra_note_reason(&m,n)==R::Ok)==allowed);
     for (int column=0;column<4;++column) {
-      const R expected=column==0 || allowed ? R::Ok : effect>18 ? R::UnknownEffect : R::PrimaryColumnOnly;
+      const R expected=column==0 || allowed ? R::Ok : effect>19 ? R::UnknownEffect : R::PrimaryColumnOnly;
       CHECK(note_effect_reason(n.effect,n.param,column)==expected);
     }
   }
