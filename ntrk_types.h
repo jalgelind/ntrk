@@ -1154,7 +1154,7 @@ struct Player {
   // effects on the row go on running through the delay, which is what the
   // effect is for; retriggering the notes instead would make it a stutter.
   int extra_ticks = 0;
-  bool row_held = false;     // final-tick delay, distinct from a fresh row at speed 1
+  bool reset_held = false;   // suppress only RST while the final tick is delayed
 
   // E6x, pattern loop. One per player rather than per channel: modules that use
   // it put it on one channel, and a per-channel loop point is a different
@@ -1162,9 +1162,6 @@ struct Player {
   int loop_row = 0;
   int loop_count = 0;
 };
-
-// Tick zero alone also names a held final tick at speed one.
-inline bool player_row_pending(const Player *p) { return p->tick == 0 && !p->row_held; }
 
 // Whether channel `c` should be dropped where the player currently is -- the
 // listener's mute, or the tune's own for the section it is in.

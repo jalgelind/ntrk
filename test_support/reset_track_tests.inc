@@ -1,3 +1,5 @@
+static void test_reset_complete_local_isolation();
+static void test_reset_legacy_held_rows();
 static FxCell reset_fx(uint8_t cmd,uint8_t param) { FxCell f;f.cmd=cmd;f.param=param;return f; }
 // Production row/render/codec owners: no test-only reset implementation.
 struct ResetSong {
@@ -307,5 +309,131 @@ static void test_reset_macro_order() {
 static void test_reset_track_state() {
   test_reset_placements_and_scopes();test_reset_operands_and_codec();
   test_reset_pitch_paths_and_ticks();test_reset_mixer_order_and_tails();
-  test_reset_render_and_seek();test_reset_interactive_runtime();test_reset_macro_order();
+  test_reset_render_and_seek();test_reset_interactive_runtime();test_reset_macro_order();test_reset_legacy_held_rows();test_reset_complete_local_isolation();
+}
+
+static void test_reset_legacy_held_rows() {
+  printf("RST guard preserves independently fixed legacy EEx note and FX timing\n");
+  for(int speed : {1,6}) for(int encoding : {-1,0,1}) {
+    ResetSong f;f.m.speed=speed;f.m.rows=1;
+    f.note(0,0)=poly_note(25,1,0xE,0xE2);
+    if(encoding==0) f.note(0,0,1)=poly_note(0,0,kFxResetTrack,0);
+    if(encoding==1) f.cell(0,0,7)=reset_fx(kFxplResetTrack,0);
+    f.cell(0,1,0)=reset_fx(mix::kFxplPanSet,192);
+    Player p;player_start(&p,&f.m);mix::Mixer mx;mix::mixer_config_read(&mx,&f.m);
+    for(int i=1;i<=18;++i) {
+      p.channels[0].pos=123;
+      const int tick=p.tick;
+      player_tick(&p,48000);mix::fxpl_run(&mx,&p,0,0,tick);
+      CHECK(p.row==0 && p.order==0 && p.ticks_elapsed==uint64_t(i));
+      CHECK(p.tick==(speed==1 ? 0 : i<6 ? i : i<18 ? 5 : 0));
+      CHECK(p.extra_ticks==(speed==1 ? 1 : i<6 ? 12 : i<18 ? 17-i : 0));
+      CHECK(p.channels[0].pos==(speed==1 || i==1 ? 0 : 123));
+      CHECK(p.pan[1]==pan_from_byte(192));
+      CHECK(p.reset_serial==uint64_t(encoding<0 ? 0 : 1));
+      if(i>1 && encoding>=0) CHECK(p.channels[0].porta_speed==29);
+      if(encoding>=0) p.channels[0].porta_speed=29;
+    }
+    if(speed==6 && encoding>=0) {
+      player_tick(&p,48000);CHECK(p.reset_serial==2); // actual next authored row
+    }
+  }
+}
+
+static void reset_capture_svf(std::vector<double>& out,const fx::Svf& f) {
+  out.insert(out.end(),{f.ic1,f.ic2,f.a1,f.a2,f.a3,f.k});
+}
+static void reset_capture_slot(std::vector<double>& out,const mix::Slot& s) {
+  out.push_back(int(s.kind));
+  for(int i=0;i<8;++i) {out.push_back(s.param[i]);out.push_back(s.base[i]);out.push_back(s.applied[i]);}
+  out.insert(out.end(),{double(s.applied_kind),s.applied_rate,s.beat_seconds,s.applied_beat,
+    s.lim_pre,s.lim_ceil,s.lim_step,s.lim_gain});
+  for(int i=0;i<2;++i) reset_capture_svf(out,s.svf[i]);
+  if(s.kind==mix::FxKind::kDelay) {
+    const fx::Delay& d=s.delay;
+    out.insert(out.end(),{double(d.capacity),double(d.write),d.rate,d.time_target,d.time_cur,d.glide,
+      d.feedback,d.damping,d.mix,double(d.ping_pong),double(d.snap),d.lp_left,d.lp_right});
+    for(int i=0;i<d.capacity*2;++i)out.push_back(d.buffer[i]);
+  }
+}
+static std::vector<double> reset_unaffected_state(const Player& p,const mix::Mixer& mx,int track) {
+  std::vector<double> out;
+  out.insert(out.end(),{p.pan[track],double(p.pan_held[track]),mx.channel_volume[track],
+    double(mx.channel_pan[track]),double(mx.channel_output[track]),mx.master_gain,mx.width,
+    double(mx.fxpl_type[track]),double(mx.fxpl_filter[track]),double(mx.fxpl_seen),
+    double(mx.fxpl_epoch),double(mx.fxpl_synced),double(mx.strip_seen),double(mx.strip_pan_dirty)});
+  for(int i=0;i<mix::kFxplValues;++i)out.push_back(mx.fxpl_val[track][i]);
+  for(int i=0;i<mix::kFxplCmdCount;++i)out.push_back(mx.fxpl_mem[track][i]);
+  for(int i=0;i<kMaxFxColumns;++i) {out.push_back(mx.fxpl_cmd[track][i]);out.push_back(mx.fxpl_param[track][i]);}
+  for(int i=0;i<kMaxMetaColumns;++i) {out.push_back(mx.fxpl_meta_cmd[i]);out.push_back(mx.fxpl_meta_param[i]);}
+  for(int i=0;i<kMaxMacros;++i)out.push_back(mx.macro_in[i]);
+  out.push_back(mx.macro_pending);
+  for(int s=0;s<mix::kSends;++s) {
+    out.push_back(mx.send_level[track][s]);out.push_back(mx.send_output[s]);out.push_back(int(mx.send_mode[s]));
+    reset_capture_slot(out,mx.send[s]);
+  }
+  for(int i=0;i<kMixrSlots;++i){out.push_back(mx.return_level[i]);out.push_back(mx.slot_peak[i]);}
+  for(int i=0;i<kMixrMasterSlots;++i)reset_capture_slot(out,mx.master_fx[i]);
+  reset_capture_slot(out,mx.insert[track]);
+  for(int nc=0;nc<p.module->note_columns[track];++nc) {
+    const int vi=nc ? kMaxChannels+track*3+nc-1 : track;
+    reset_capture_svf(out,mx.voice_filter[vi]);reset_capture_svf(out,mx.voice_filter_r[vi]);
+    out.push_back(mx.voice_pos[vi]);out.push_back(mx.voice_age[vi]);
+    const Channel& c=nc ? p.extra_channels[track][nc-1] : p.channels[track];
+    out.insert(out.end(),{double(c.instrument),c.tune_ratio,c.period,c.base_period,c.target_period,
+      double(c.pitch_note),c.volume,c.pos,double(c.stop_frame),c.step,double(c.playing),
+      c.env_level,c.env_step,c.env_fpms,double(c.env_stage),double(c.porta_speed),double(c.tone_speed),
+      double(c.volslide),double(c.offset),double(c.arpeggio),double(c.vib_speed),double(c.vib_depth),
+      double(c.vib_pos),double(c.vib_wave),double(c.trem_speed),double(c.trem_depth),double(c.trem_pos),
+      double(c.trem_wave),c.trem_offset,double(c.rng),double(c.finetune),double(c.glissando),c.accent,
+      c.slide_k,double(c.slide_ticks),c.slide_rate,c.synth_glide,double(c.retrig),double(c.cut_tick),
+      double(c.cut_pending),double(c.delay_tick),double(c.delay_pending),double(c.delay_note)});
+  }
+  return out;
+}
+static void test_reset_complete_local_isolation() {
+  printf("RST local isolation: independent full strip/filter/delay state and real stereo audio controls\n");
+  ResetSong song[2];Player player[2];mix::Mixer mixer[2];float delay[2][2][512]={};
+  for(int side=0;side<2;++side) {
+    ResetSong& f=song[side];Player& p=player[side];mix::Mixer& mx=mixer[side];
+    f.m.rows=2;f.seed(p);p.muted[0]=p.muted[2]=true;
+    for(int c=0;c<3;++c)for(int nc=0;nc<4;++nc)player_voice(&p,c,nc)->stop_frame=0;
+    if(side==0)f.note(1,0,3)=poly_note(0,0,kFxResetTrack,0);
+    // Affected track is muted only at the output: its voices and commands still
+    // advance. The audible track and its bus tails are the independent control.
+    f.cell(0,1,0)=reset_fx(mix::kFxplCutoffSet,140);f.cell(0,1,1)=reset_fx(mix::kFxplResSet,150);
+    f.cell(0,1,2)=reset_fx(mix::kFxplTypeSet,1);f.cell(0,1,3)=reset_fx(mix::kFxplPanSet,160);
+    f.cell(0,1,4)=reset_fx(mix::kFxplSendSet,128);f.cell(0,1,5)=reset_fx(mix::kFxplSendSet+1,96);
+    f.cell(1,1,0)=reset_fx(mix::kFxplCutoffSlide,2);f.cell(1,1,1)=reset_fx(mix::kFxplPanSlide,1);
+    f.cell(1,1,2)=reset_fx(mix::kFxplSendSlide,uint8_t(-2));
+    f.cell(1,1,3)=reset_fx(mix::kFxplSlotSlide+mix::kSlotInsert*8+1,1);
+    CHECK(mix::mixer_config_read(&mx,&f.m));
+    mx.channel_volume[1]=.7f;mx.master_gain=.81f;mx.width=.8f;
+    mx.insert[1].param[1]=.4f;mx.insert[1].param[2]=.6f;mix::slot_set_kind(&mx.insert[1],mix::FxKind::kFilter);
+    for(int s=0;s<2;++s) {
+      CHECK(fx::delay_init(&mx.send[s].delay,delay[side][s],sizeof delay[side][s],48000,.004f));
+      mx.send[s].param[0]=.00075f;mx.send[s].param[1]=.35f;mx.send[s].param[3]=.6f;
+      mix::slot_set_kind(&mx.send[s],mix::FxKind::kDelay);
+    }
+    double out[512]={};for(int n=0;n<5760;n+=240)mix::mixer_render_add(&mx,&p,out,240,2,48000);
+    mx.fxpl_mem[0][mix::kFxplSendSet]=77;mx.fxpl_filter[0]=true;
+    mx.send_level[0][0]=.9f;p.channels[0].porta_speed=29;p.channels[0].volume=3;
+  }
+  CHECK(mixer[0].send[0].delay.buffer!=mixer[1].send[0].delay.buffer);
+  CHECK(mixer[0].send[1].delay.buffer!=mixer[1].send[1].delay.buffer);
+  CHECK(reset_unaffected_state(player[0],mixer[0],1)==reset_unaffected_state(player[1],mixer[1],1));
+  double tail=0;for(int i=0;i<mixer[0].send[0].delay.capacity*2;++i)tail+=fabs(delay[0][0][i]);CHECK(tail>0);
+  double energy=0;
+  for(int frames : {1,37,240,240,240,240}) {
+    double a[480]={},b[480]={};
+    mix::mixer_render_add(&mixer[0],&player[0],a,frames,2,48000);
+    mix::mixer_render_add(&mixer[1],&player[1],b,frames,2,48000);
+    for(int i=0;i<frames*2;++i) {CHECK(a[i]==b[i]);energy+=fabs(a[i]);}
+    CHECK(reset_unaffected_state(player[0],mixer[0],1)==reset_unaffected_state(player[1],mixer[1],1));
+    CHECK(player[0].channels[0].porta_speed==0 && player[1].channels[0].porta_speed==29);
+    CHECK(player[0].channels[0].volume==song[0].m.instruments[0].volume && player[1].channels[0].volume==3);
+    CHECK(mixer[0].fxpl_mem[0][mix::kFxplSendSet]==0 && mixer[1].fxpl_mem[0][mix::kFxplSendSet]==77);
+    CHECK(!mixer[0].fxpl_filter[0] && mixer[1].fxpl_filter[0]);
+  }
+  CHECK(energy>0 && player[0].channels[1].playing && player[1].channels[1].playing);
 }

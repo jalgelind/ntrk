@@ -253,7 +253,7 @@ public:
     if (paused_ || !active_) return Status::Ok;
     rendering_=true;
     for (int done=0;done<frames && active_;) {
-      if (!draining_ && player_->sequencing && player_->until_tick<=0.0 && player_row_pending(player_)) boundary_(uint32_t(done));
+      if (!draining_ && player_->sequencing && player_->until_tick<=0.0 && player_->tick==0) boundary_(uint32_t(done));
       if (!active_) break;
       // Do not pre-call player_run_begin: mixer must own its pre-tick FXPL snapshot.
       // Render one frame at a new tick, then bound runs by the authoritative residual.
@@ -316,7 +316,7 @@ public:
     for (;;) {
       if (!clock.wait()) return none;
       const uint64_t f=clock.frames;
-      if (clock.tick==0 && !clock.held) {
+      if (clock.tick==0) {
         bool hit=!s;
         if (s) {
           const bool end=k>=len;

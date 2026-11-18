@@ -1675,7 +1675,7 @@ mixer_render_add(Mixer *mx, Player *player, double *buffer, int frames,
     // plane can learn which row is starting. See fxpl_run.
     const int at_order = player->order;
     const int at_row = player->row;
-    const int at_tick = player_row_pending(player) ? 0 : 1;
+    const int at_tick = player->tick;
 
     int run = player_run_begin(player, rate, frames - frame);
     if (run == 0)

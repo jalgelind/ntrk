@@ -2668,7 +2668,7 @@ player_seek(Player *player, int order, int row) {
   player->order = order;
   player->row = row;
   player->tick = 0;
-  player->row_held = false;
+  player->reset_held = false;
   player->until_tick = 0.0;
   player->break_row = -1;
   player->jump_order = -1;
@@ -2717,10 +2717,9 @@ frames_per_tick(const Player *player, double sample_rate) {
 // The tick counter transition, shared by playback and clock lookahead. EEx
 // holds the final tick instead of advancing the arrangement.
 inline bool
-advance_tick(int &tick, int speed, int &extra, bool *held = nullptr) {
-  if (held) *held = false;
+advance_tick(int &tick, int speed, int &extra) {
   if (++tick < speed) return false;
-  if (extra > 0) { --extra; tick = speed - 1; if (held) *held = true; return false; }
+  if (extra > 0) { --extra; tick = speed - 1; return false; }
   tick = 0;
   return true;
 }
@@ -2730,11 +2729,10 @@ advance_tick(int &tick, int speed, int &extra, bool *held = nullptr) {
 // No Player copy (voices are large), callbacks or future row commands.
 struct TickCountdown {
   int tick, extra, speed;
-  bool held;
   double residual, duration;
   uint64_t frames;
   TickCountdown(const Player *p, double rate)
-      : tick(p->tick), extra(p->extra_ticks), speed(p->speed), held(p->row_held),
+      : tick(p->tick), extra(p->extra_ticks), speed(p->speed),
         residual(p->until_tick), duration(frames_per_tick(p, rate)), frames(0) {}
   bool wait() {
     // Keep the shared int ceil conversion defined. Reject nonfinite values too.
@@ -2749,7 +2747,7 @@ struct TickCountdown {
   }
   void fire() {
     residual += duration;
-    advance_tick(tick, speed, extra, &held);
+    advance_tick(tick, speed, extra);
   }
 };
 
@@ -3286,7 +3284,7 @@ player_row(Player *player, double sample_rate) {
   // reset a track once, and all remaining commands keep their normal order.
   uint16_t reset = 0;
   const uint16_t all = (uint16_t) ((1u << m->channels) - 1u);
-  for (int c = 0; c < m->channels; ++c) {
+  if (!player->reset_held) for (int c = 0; c < m->channels; ++c) {
     for (int nc = 0; nc < m->note_columns[c]; ++nc) {
       const Note &n = *module_note(m, pattern, player->row, c, nc);
       if (n.effect == kFxResetTrack) {
@@ -3888,14 +3886,14 @@ player_frames_until_row(const Player *player, double rate) {
   const Module *m = player->module;
   if (m->order_count < 1 || m->pattern_count < 1 || m->rows < 1 || m->channels < 1)
     return UINT32_MAX;
-  if (!player_row_pending(player)) {
+  if (player->tick != 0) {
     int order, row;
     if (!player_next_position(player, order, row)) return UINT32_MAX;
   }
   TickCountdown clock(player, rate);
   for (;;) {
     if (!clock.wait() || clock.frames >= UINT32_MAX) return UINT32_MAX;
-    if (!clock.tick && !clock.held) return uint32_t(clock.frames);
+    if (!clock.tick) return uint32_t(clock.frames);
     clock.fire();
   }
 }
@@ -3925,13 +3923,17 @@ player_tick(Player *player, double sample_rate) {
   if (player->row < 0 || player->row >= m->rows)
     player->row = player->row < 0 ? 0 : m->rows - 1;
 
-  if (player_row_pending(player))
+  if (player->tick == 0)
     player_row(player, sample_rate);
   else
     player_effects(player, sample_rate);
 
-  if (advance_tick(player->tick, player->speed, player->extra_ticks, &player->row_held))
-    player_advance(player);
+  // The legacy tick/row transition is unchanged. Only RST distinguishes a held
+  // final tick from another authored row, using the delay consumed by its owner.
+  const int extra = player->extra_ticks;
+  const bool advanced = advance_tick(player->tick, player->speed, player->extra_ticks);
+  player->reset_held = !advanced && player->extra_ticks < extra;
+  if (advanced) player_advance(player);
 }
 
 // One frame of an instrument, on the 8-bit scale the mixer's `1 / 128` expects.
